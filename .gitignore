@@ -1,1 +1,7 @@
 /.venv/
+/images/
+/app/demos/
+/.idea/
+/data/chroma/
+/rag-aom.iml
+/identifier.sqlite

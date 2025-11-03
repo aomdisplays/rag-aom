@@ -71,7 +71,7 @@ def _extract_structured_content(text: str) -> Dict[str, Any]:
 
 
 def _semantic_chunking(text: str, max_chunk_size: int = 1500, min_chunk_size: int = 500) -> List[str]:
-    """使用语义感知的方式分块，保持上下文连贯性"""
+
     # 如果文本小于最大块大小，直接返回
     if len(text) <= max_chunk_size:
         return [text]
@@ -218,6 +218,11 @@ def _extract_entity_type_and_id(content: str) -> Dict[str, Any]:
     if faq_id_match:
         entity_info['faq_id'] = faq_id_match.group(1)
 
+    # 文章ID处理
+    article_id_match = re.search(r'articleId[:\s=]+(\d+)', content)
+    if article_id_match:
+        entity_info['article_id'] = article_id_match.group(1)
+
     # 分类路径
     category_path_match = re.search(r'categoryFullPath[:\s=]+(.*?)(?:\n|$)', content)
     if category_path_match:
@@ -230,12 +235,16 @@ def _extract_entity_type_and_id(content: str) -> Dict[str, Any]:
         entity_info['entity_type'] = 'category'
     elif 'faqId:' in content or 'question:' in content or 'faqQuestion:' in content:
         entity_info['entity_type'] = 'faq'
+    elif 'articleTitle:' in content or 'articleId:' in content or 'articleIds:' in content:
+        entity_info['entity_type'] = 'article'
     elif product_ids:
         entity_info['entity_type'] = 'product'
     elif category_ids:
         entity_info['entity_type'] = 'category'
     elif 'faq_id' in entity_info:
         entity_info['entity_type'] = 'faq'
+    elif 'article_id' in entity_info:
+        entity_info['entity_type'] = 'article'
     else:
         entity_info['entity_type'] = 'unknown'
 
@@ -291,7 +300,7 @@ def load_file_bytes(file_name: str, content_bytes: bytes) -> List[Document]:  # 
 
 
 def split_documents(documents: List[Document], chunk_size: int = 1500, chunk_overlap: int = 200) -> List[Document]:
-    """使用语义感知的方式分块文档，保持上下文连贯性，并支持分层检索"""
+
     if not documents:  # 如果文档列表为空
         return []  # 直接返回空列表
     
@@ -299,6 +308,7 @@ def split_documents(documents: List[Document], chunk_size: int = 1500, chunk_ove
     product_docs = {}  # 产品文档 {product_id: doc}
     category_docs = {}  # 分类文档 {category_id: doc}
     faq_docs = []  # FAQ文档
+    article_docs = {}  # 文章文档 {article_id: [doc]}
     other_docs = []  # 其他文档
     
     # 第一步：分类文档
@@ -326,6 +336,19 @@ def split_documents(documents: List[Document], chunk_size: int = 1500, chunk_ove
                 category_docs.setdefault(cid, []).append(doc)
         elif content_type == 'faq':
             faq_docs.append(doc)
+        elif content_type == 'article':
+            # 支持 articleIds 或单个 articleId
+            article_ids = metadata.get('article_ids')
+            if not article_ids and 'article_id' in metadata:
+                article_ids = [str(metadata.get('article_id'))]
+
+            if isinstance(article_ids, str):
+                article_ids = [aid.strip() for aid in article_ids.split(',') if aid.strip()]
+            elif not isinstance(article_ids, list) or not article_ids:
+                article_ids = []
+
+            for aid in article_ids:
+                article_docs.setdefault(aid, []).append(doc)
         else:
             other_docs.append(doc)
     
@@ -403,7 +426,31 @@ def split_documents(documents: List[Document], chunk_size: int = 1500, chunk_ove
                 )
                 result_docs.append(chunk_doc)
 
-    # 第四步：处理FAQ文档，关联多个产品和分类信息
+    # 第四步：处理文章文档
+    for article_id, doc_list in article_docs.items():
+        for doc in doc_list:
+            chunks = _semantic_chunking(
+                doc.page_content,
+                max_chunk_size=chunk_size,
+                min_chunk_size=chunk_size // 3
+            )
+
+            for i, chunk in enumerate(chunks):
+                chunk_metadata = dict(doc.metadata or {})
+                chunk_metadata["chunk_index"] = i
+                chunk_metadata["total_chunks"] = len(chunks)
+                chunk_metadata["doc_type"] = "article"
+                chunk_metadata["content_type"] = "article"
+                # 保留主键与集合
+                chunk_metadata["article_id"] = str(article_id)
+
+                chunk_doc = Document(
+                    page_content=chunk,
+                    metadata=chunk_metadata
+                )
+                result_docs.append(chunk_doc)
+
+    # 第五步：处理FAQ文档，关联多个产品和分类信息
     for doc in faq_docs:
         metadata = doc.metadata or {}
 
@@ -454,7 +501,7 @@ def split_documents(documents: List[Document], chunk_size: int = 1500, chunk_ove
             )
             result_docs.append(chunk_doc)
     
-    # 第五步：处理其他文档
+    # 第六步：处理其他文档
     for doc in other_docs:
         # 使用语义分块方法
         chunks = _semantic_chunking(

@@ -1,4 +1,5 @@
 import json
+
 import numpy as np
 from langchain_openai import ChatOpenAI  # 导入OpenAI对话模型适配器
 import httpx  # 导入httpx以便为ChatOpenAI提供代理
@@ -167,7 +168,10 @@ async def answer_with_rag_stream(question: str, top_k_kb: int) -> AsyncGenerator
         "Content-Type": "application/json"
     }
 
-    proxy = settings.proxy_url
+    proxy = settings.proxy_url.strip() if settings.proxy_url else None
+    if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
+        proxy = None
+
     accumulated_text = ""
 
     async with httpx.AsyncClient(proxy=proxy, timeout=120) as client:
@@ -283,7 +287,9 @@ async def answer_with_chat_rag_stream(
         "Content-Type": "application/json"
     }
     accumulated_text = ""
-    proxy = settings.proxy_url
+    proxy = settings.proxy_url.strip() if settings.proxy_url else None
+    if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
+        proxy = None
     async with httpx.AsyncClient(proxy=proxy, timeout=120) as client:
         url = (settings.openai_base_url.rstrip("/") + "/v1/chat/completions"
                if settings.openai_base_url else "https://api.openai.com/v1/chat/completions")

@@ -67,7 +67,7 @@ def add_texts(texts: str) -> int:  # 定义将文本列表写入向量库的函�
     return 1  # 成功添加1条
 
 
-def search_texts_with_scores(query: str, top_k: int = 4, hierarchical: bool = True):  # 返回(文档, 分数)
+def search_texts_with_scores(query: str, top_k: int = 5, hierarchical: bool = True):  # 返回(文档, 分数)
     vectorstore = get_vectorstore()
     try:
         # 增加检索数量，以便后续分层过滤
@@ -364,8 +364,8 @@ def list_kb_items_grouped(page: int = 1, page_size: int = 20, file_name: Optiona
     }
 
 
-def get_kb_item_chunks(source: str) -> list:
-    """获取指定来源/文件的所有分块"""
+def get_kb_item_chunks(source: str, page: int = 1, page_size: int = 20) -> dict:
+    """获取指定来源/文件的分块，支持分页查询"""
     vectorstore = get_vectorstore()
     try:
         collection = vectorstore._collection  # type: ignore[attr-defined]
@@ -396,19 +396,34 @@ def get_kb_item_chunks(source: str) -> list:
         metas = result.get("metadatas", [])
         ids = result.get("ids", [])
 
-    # 构建返回结果
-    chunks = []
+    # 构建所有分块
+    all_chunks = []
     for i, content in enumerate(docs):
         metadata = metas[i] if i < len(metas) else {}
-
         doc_id = ids[i] if i < len(ids) else str(i)
-        chunks.append({
+        all_chunks.append({
             "id": doc_id,
             "content": content,
             "metadata": metadata
         })
 
-    return chunks
+    # 计算分页
+    total_chunks = len(all_chunks)
+    page = max(1, int(page))
+    page_size = max(1, int(page_size))
+    start_idx = (page - 1) * page_size
+    end_idx = start_idx + page_size
+    
+    # 获取当前页的分块
+    paged_chunks = all_chunks[start_idx:end_idx] if start_idx < total_chunks else []
+    
+    return {
+        "source": source,
+        "total": total_chunks,
+        "page": page,
+        "page_size": page_size,
+        "chunks": paged_chunks
+    }
 
 
 def delete_kb_items(ids: Optional[List[str]] = None, file_names: Optional[List[str]] = None) -> int:
@@ -519,37 +534,63 @@ def _merge_document_chunks_with_priority(doc_pairs: List[tuple[Document, float |
         if missing_indices:
             try:
                 collection = vectorstore._collection
-                
-                # 构建查询条件
-                where_conditions = {
-                    "file_name": file_name,
-                    "doc_type": doc_type
-                }
-                
-                if row != 0:  # 如果row不为0，添加到查询条件
-                    where_conditions["row"] = row
-                
-                # 查询所有相关分块
+
+                # 优先使用主键查询（product/category/faq/article），否则退化为按 file_name 查询
+                id_where = None
+                if doc_type == "product":
+                    pid = metadata.get("product_id")
+                    if not pid:
+                        pids = metadata.get("product_ids")
+                        if isinstance(pids, list) and pids:
+                            pid = str(pids[0])
+                        elif isinstance(pids, str) and pids.strip():
+                            pid = pids.split(',')[0].strip()
+                    if pid:
+                        id_where = {"product_ids": str(pid)}
+                elif doc_type == "category":
+                    cid = metadata.get("category_id")
+                    if not cid:
+                        cids = metadata.get("category_ids")
+                        if isinstance(cids, list) and cids:
+                            cid = str(cids[0])
+                        elif isinstance(cids, str) and cids.strip():
+                            cid = cids.split(',')[0].strip()
+                    if cid:
+                        id_where = {"category_ids": str(cid)}
+                elif doc_type == "faq":
+                    fid = metadata.get("faq_id")
+                    if fid:
+                        id_where = {"faq_id": str(fid)}
+                elif doc_type == "article":
+                    aid = metadata.get("article_id")
+                    if aid:
+                        id_where = {"article_id": str(aid)}
+
+                query_where = id_where if id_where else {"file_name": file_name}
+
                 result = collection.get(
-                    where=where_conditions,
+                    where=query_where,
                     include=["documents", "metadatas"]
                 )
-                
+
                 docs = result.get("documents", [])
                 metas = result.get("metadatas", [])
-                
-                # 查找缺失的分块
+
+                # 查找缺失的分块（再按 doc_type/row 进行本地过滤）
                 for i, content in enumerate(docs):
                     if i < len(metas):
                         chunk_metadata = metas[i]
+                        if chunk_metadata.get("doc_type") != doc_type:
+                            continue
+                        if row != 0 and chunk_metadata.get("row", 0) != row:
+                            continue
+
                         chunk_idx = chunk_metadata.get("chunk_index")
-                        
                         if chunk_idx in missing_indices:
                             missing_doc = Document(page_content=content, metadata=chunk_metadata)
-                            # 为缺失的分块分配一个较低的分数
                             missing_score = score * 0.8 if score is not None else None
                             current_doc_chunks.append((missing_doc, missing_score))
-                            
+
             except Exception as e:
                 print(f"Warning: Failed to query missing chunks for {doc_key}: {e}")
         
@@ -588,5 +629,4 @@ def _merge_document_chunks_with_priority(doc_pairs: List[tuple[Document, float |
             )
             
             merged_results.append((merged_doc, best_score))
-    
     return merged_results

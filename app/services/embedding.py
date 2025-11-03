@@ -11,7 +11,10 @@ def get_embedder() -> Embeddings:  # 定义获取嵌入模型的函数，返回�
     global _embedder  # 声明使用模块级全局变量
     if _embedder is None:  # 如果缓存中还没有实例
         http_client = None
-        if settings.proxy_url:
+        proxy = settings.proxy_url.strip() if settings.proxy_url else None
+        if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
+            proxy = None
+        if proxy:
             try:
                 http_client = httpx.Client(proxy=settings.proxy_url, timeout=60)  # type: ignore[arg-type]
             except TypeError:

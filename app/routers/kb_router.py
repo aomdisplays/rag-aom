@@ -26,9 +26,11 @@ async def kb_list(
 @router.get("/chunks/{source}", response_model=KbChunksResponse)
 async def kb_chunks(
         source: str = Path(..., description="文件名或来源"),
+        page: int = Query(1, ge=1, description="页码，从1开始"),
+        page_size: int = Query(20, ge=1, le=200, description="每页大小，默认20，最大200"),
 ) -> KbChunksResponse:
-    chunks = get_kb_item_chunks(source)
-    return KbChunksResponse(source=source, chunks=chunks)
+    data = get_kb_item_chunks(source, page=page, page_size=page_size)
+    return KbChunksResponse(**data)
 
 @router.post("/delete", response_model=KbDeleteResponse)
 async def kb_delete(body: KbDeleteRequest) -> KbDeleteResponse:

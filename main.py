@@ -6,7 +6,7 @@ from app.routers.kb_router import router as admin_kb_router  # 导入知识库�
 
 app = FastAPI(title="ChatGPT+RAG Private knowledge base", version="0.1.0")  # 创建FastAPI应用并设置标题与版本
 
-app.middleware("http")(api_middleware)
+# app.middleware("http")(api_middleware)
 
 @app.get("/")  # 定义根路径GET接口
 async def root():  # 定义处理函数
@@ -15,5 +15,3 @@ async def root():  # 定义处理函数
 # 挂载业务路由
 app.include_router(query_router)  # 注册/query相关路由
 app.include_router(admin_kb_router)  # 注册/admin/kb相关路由
-
-

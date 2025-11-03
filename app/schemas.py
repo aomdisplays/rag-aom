@@ -68,7 +68,10 @@ class KbGroupedListResponse(BaseModel):
 
 class KbChunksResponse(BaseModel):
     source: str = Field(..., description="文件名或来源")
-    chunks: List[KbChunkItem] = Field(default_factory=list, description="分块详情列表")
+    total: int = Field(..., description="总分块数量")
+    page: int = Field(..., description="当前页码")
+    page_size: int = Field(..., description="每页大小")
+    chunks: List[KbChunkItem] = Field(default_factory=list, description="当前页分块详情列表")
 
 
 class KbDeleteRequest(BaseModel):
