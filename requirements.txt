@@ -1,0 +1,29 @@
+# --- Core Web Framework ---
+fastapi==0.116.1
+uvicorn==0.35.0
+starlette==0.47.2
+httpx==0.28.1
+python-multipart==0.0.20
+
+# --- LangChain + Embeddings + RAG ---
+langchain==0.3.27
+langchain-core==0.3.74
+langchain-community==0.3.27
+langchain-openai==0.3.30
+langchain-chroma==0.2.5
+langchain-text-splitters==0.3.9
+chromadb==1.0.17
+openai==1.99.9
+
+# --- Data Processing & Validation ---
+pydantic==2.11.7
+pydantic-settings==2.10.1
+python-dotenv==1.1.1
+numpy==2.3.2
+
+# --- Document Processing ---
+pypdf==6.0.0
+python-docx==1.2.0
+
+# --- Redis (for auth middleware) ---
+redis==7.0.0
