@@ -16,13 +16,6 @@ class Settings:  # 定义Settings类用于集中管理配置
         self.default_top_k_kb: int = int(os.getenv("DEFAULT_TOP_K_KB", "4"))  # 知识库检索默认topK
         # 知识库检索相似度阈值：低于此值的片段将被过滤掉（0.0-1.0，默认0.5）
         self.kb_similarity_threshold: float = float(os.getenv("KB_SIMILARITY_THRESHOLD", "0.5"))
-        # 代理地址，优先读取 PROXY，其次 HTTPS_PROXY / HTTP_PROXY，例如："http://127.0.0.1:7897" 或 "socks5h://127.0.0.1:7897"
-        self.proxy_url: str = (
-                os.getenv("PROXY")
-                or os.getenv("HTTPS_PROXY")
-                or os.getenv("HTTP_PROXY")
-                or ""
-        )
 
         # OpenAI 配置
         self.openai_base_url: str = os.getenv("OPENAI_BASE_URL", "")
@@ -38,6 +31,16 @@ class Settings:  # 定义Settings类用于集中管理配置
         self.token_margin: int = int(os.getenv("TOKEN_MARGIN", "500"))
         self.api_key: str = str(os.getenv("API_KEY", ""))
         self.redis_url: str = str(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+        self.embedding_backend: str = os.getenv("EMBEDDING_BACKEND", "openai")
+        self.hf_embedding_model: str = os.getenv("HF_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+
+        self.oss_presign_endpoint: str = os.getenv("OSS_PRESIGN_ENDPOINT", "")
+        self.oss_key_prefix: str = os.getenv("OSS_KEY_PREFIX", "")
+        self.oss_access_key_id: str = os.getenv("OSS_ACCESS_KEY_ID", "")
+        self.oss_access_key_secret: str = os.getenv("OSS_ACCESS_KEY_SECRET", "")
+        self.oss_endpoint: str = os.getenv("OSS_ENDPOINT", "")
+        self.oss_bucket: str = os.getenv("OSS_BUCKET", "")
+        self.oss_public_host: str = os.getenv("OSS_PUBLIC_HOST", "")
 
 
 # 创建全局设置实例，供其他模块导入使用

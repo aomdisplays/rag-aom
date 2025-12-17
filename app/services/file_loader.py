@@ -223,6 +223,22 @@ def _extract_entity_type_and_id(content: str) -> Dict[str, Any]:
     if article_id_match:
         entity_info['article_id'] = article_id_match.group(1)
 
+    # 图片URL处理（支持 image / imageUrl / imageUrls / images / cover / banner）
+    # 单图片字段，优先取第一匹配作为主图
+    single_image_match = re.search(r'(?:image|imageUrl|cover|banner)[:\s=]+(https?://\S+)', content)
+    if single_image_match:
+        entity_info['image_url'] = single_image_match.group(1).strip()
+
+    # 多图片字段，逗号或空白/换行分隔，统一收集为列表
+    multi_images_match = re.search(r'(?:imageUrls|images)[:\s=]+(.+?)(?:\n|$)', content)
+    if multi_images_match:
+        raw = multi_images_match.group(1).strip()
+        urls = re.findall(r'https?://\S+', raw)
+        if urls:
+            entity_info['image_urls'] = urls
+            if 'image_url' not in entity_info:
+                entity_info['image_url'] = urls[0]
+
     # 分类路径
     category_path_match = re.search(r'categoryFullPath[:\s=]+(.*?)(?:\n|$)', content)
     if category_path_match:

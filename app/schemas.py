@@ -39,6 +39,9 @@ class ChatRequest(BaseModel):
     topic_similarity_threshold: Optional[float] = Field(None, description="自动判别是否新话题的相似度阈值 [0,1]")
     # token预算控制
     max_input_tokens: Optional[int] = Field(None, description="单次提示词输入token上限")
+    # 图片输入（可选）：支持图片URL与Base64（data URI或纯b64）
+    image_urls: Optional[List[str]] = Field(default=None, description="用户上传或引用的图片URL列表")
+    images_base64: Optional[List[str]] = Field(default=None, description="用户上传的图片Base64数据列表")
 
 
 class ChatResponse(BaseModel):

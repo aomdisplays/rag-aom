@@ -1,4 +1,5 @@
 import os  # 导入os模块用于目录操作
+import logging
 from typing import List, Optional  # 导入类型标注所需类型
 from langchain_chroma import Chroma  # 导入Chroma向量库适配器
 from langchain.docstore.document import Document  # 导入Document类型用于封装文本及元数据
@@ -7,6 +8,9 @@ from app.services.embedding import get_embedder  # 导入嵌入模型获取函�
 
 
 _vectorstore: Optional[Chroma] = None  # 定义模块级缓存变量用于保存向量库对象
+logger = logging.getLogger("rag_aom.vectorstore")
+_chunk_query_cache: dict[str, list[tuple[str, dict]]] = {}
+_CHUNK_CACHE_LIMIT: int = 200
 
 
 def _ensure_persist_dir() -> None:  # 定义私有函数确保持久化目录存在
@@ -288,23 +292,23 @@ def add_documents(documents: List[Document]) -> int:
     total_docs = len(serializable_docs)
     num_batches = (total_docs + max_batch_size - 1) // max_batch_size
 
-    print(f"🧠 [VectorStore] Start adding {total_docs} documents in {num_batches} batches...")
+    logger.info(f"Start adding {total_docs} documents in {num_batches} batches")
 
     added_count = 0
 
     # 分批写入 Chroma，防止 InternalError
     for i in range(0, total_docs, max_batch_size):
         batch = serializable_docs[i:i + max_batch_size]
-        print(f"📦 Adding batch {i // max_batch_size + 1}/{num_batches} with {len(batch)} docs...")
+        logger.info(f"Adding batch {i // max_batch_size + 1}/{num_batches} size={len(batch)}")
         vectorstore.add_documents(batch)
         added_count += len(batch)
 
     # 持久化保存
     if hasattr(vectorstore, "persist"):
         vectorstore.persist()
-        print("💾 VectorStore persisted successfully.")
+        logger.info("VectorStore persisted successfully")
 
-    print(f"✅ [VectorStore] Added {added_count} documents successfully.")
+    logger.info(f"Added {added_count} documents successfully")
     return added_count
 
 
@@ -437,7 +441,7 @@ def delete_kb_items(ids: Optional[List[str]] = None, file_names: Optional[List[s
         try:
             vectorstore.delete(ids=ids)
         except Exception as e:
-            print(f"Delete by ids failed: {e}")
+            logger.error(f"Delete by ids failed: {e}")
 
     # 再按文件名列表删除
     if file_names:
@@ -453,14 +457,14 @@ def delete_kb_items(ids: Optional[List[str]] = None, file_names: Optional[List[s
                 # 执行删除
                 vectorstore.delete(where=filt)
             except Exception as e:
-                print(f"Delete by file_name '{file_name}' failed: {e}")
+                logger.error(f"Delete by file_name '{file_name}' failed: {e}")
 
     # 尝试持久化
     if hasattr(vectorstore, "persist"):
         try:
             vectorstore.persist()
         except Exception:
-            pass
+            logger.warning("Persist after delete failed")
 
     return total_deleted
 
@@ -568,31 +572,31 @@ def _merge_document_chunks_with_priority(doc_pairs: List[tuple[Document, float |
 
                 query_where = id_where if id_where else {"file_name": file_name}
 
-                result = collection.get(
-                    where=query_where,
-                    include=["documents", "metadatas"]
-                )
+                cache_key = doc_key
+                if cache_key not in _chunk_query_cache:
+                    result = collection.get(
+                        where=query_where,
+                        include=["documents", "metadatas"]
+                    )
+                    docs = result.get("documents", [])
+                    metas = result.get("metadatas", [])
+                    _chunk_query_cache[cache_key] = [(docs[i], metas[i] if i < len(metas) else {}) for i in range(len(docs))]
+                    if len(_chunk_query_cache) > _CHUNK_CACHE_LIMIT:
+                        _chunk_query_cache.pop(next(iter(_chunk_query_cache)))
 
-                docs = result.get("documents", [])
-                metas = result.get("metadatas", [])
-
-                # 查找缺失的分块（再按 doc_type/row 进行本地过滤）
-                for i, content in enumerate(docs):
-                    if i < len(metas):
-                        chunk_metadata = metas[i]
-                        if chunk_metadata.get("doc_type") != doc_type:
-                            continue
-                        if row != 0 and chunk_metadata.get("row", 0) != row:
-                            continue
-
-                        chunk_idx = chunk_metadata.get("chunk_index")
-                        if chunk_idx in missing_indices:
-                            missing_doc = Document(page_content=content, metadata=chunk_metadata)
-                            missing_score = score * 0.8 if score is not None else None
-                            current_doc_chunks.append((missing_doc, missing_score))
+                for content, chunk_metadata in _chunk_query_cache.get(cache_key, []):
+                    if chunk_metadata.get("doc_type") != doc_type:
+                        continue
+                    if row != 0 and chunk_metadata.get("row", 0) != row:
+                        continue
+                    chunk_idx = chunk_metadata.get("chunk_index")
+                    if chunk_idx in missing_indices:
+                        missing_doc = Document(page_content=content, metadata=chunk_metadata)
+                        missing_score = score * 0.8 if score is not None else None
+                        current_doc_chunks.append((missing_doc, missing_score))
 
             except Exception as e:
-                print(f"Warning: Failed to query missing chunks for {doc_key}: {e}")
+                logger.warning(f"Failed to query missing chunks for {doc_key}: {e}")
         
         # 合并当前文档的所有分块
         if len(current_doc_chunks) == 1:

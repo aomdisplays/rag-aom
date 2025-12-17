@@ -1,5 +1,6 @@
 # auth_middleware.py
 import time
+import logging
 
 from fastapi import Request
 from starlette.responses import JSONResponse
@@ -22,6 +23,7 @@ REDIS_URL = settings.redis_url
 
 # 初始化 Redis 客户端
 redis: Redis | None = None
+logger = logging.getLogger("rag_aom.middleware.auth")
 
 async def get_redis() -> Redis:
     global redis
@@ -45,13 +47,13 @@ async def api_middleware(request: Request, call_next):
     if origin:
         allowed = any(origin.startswith(allowed_prefix) for allowed_prefix in ALLOWED_ORIGINS)
         if not allowed:
-            print(f"❌ Forbidden origin: {origin}")
+            logger.warning(f"Forbidden origin: {origin}")
             return JSONResponse(
                 status_code=403,
                 content={"detail": f"Forbidden origin: {origin}"}
             )
     else:
-        print("⚠️ No Origin header found")
+        logger.warning("No origin header")
         return JSONResponse(
             status_code=403,
             content={"detail": "Forbidden origin: None"}
@@ -77,13 +79,12 @@ async def api_middleware(request: Request, call_next):
 
     try:
         count = await redis_client.eval(lua_script, 1, key, RATE_LIMIT, RATE_PERIOD)
-        print(f"[RateLimit] key={key}, count={count}")
     except Exception as e:
-        # Redis 异常时不阻断主流程，但记录日志
-        print(f"[RateLimit] Redis error: {e}")
+        logger.error(f"redis error: {e}")
         count = 1
 
     if int(count) > RATE_LIMIT:
+        logger.warning(f"Rate limit exceeded: {client_ip}")
         return JSONResponse(
             status_code=429,
             content={

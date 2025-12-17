@@ -1,17 +1,58 @@
 import json
+import re
 
 import numpy as np
-from langchain_openai import ChatOpenAI  # 导入OpenAI对话模型适配器
-import httpx  # 导入httpx以便为ChatOpenAI提供代理
-from langchain.prompts import ChatPromptTemplate  # 导入提示模板
+import httpx
+import logging
 from app.config import settings  # 导入配置
 from app.services.vectorstore import search_texts_with_scores  # 导入带相似度分数的检索函数
 from app.services.embedding import get_embedder  # 嵌入模型
-from typing import AsyncGenerator, List, Dict, Optional
+from typing import AsyncGenerator, List, Dict, Optional, Any
 
 # 内存会话存储：{session_id: [{"role": "...", "content": "..."}, ...]}
 # 每个会话最多保存最近6轮对话（12条消息）
 _session_store: Dict[str, List[Dict[str, str]]] = {}
+logger = logging.getLogger("rag_aom.rag_chain")
+_MAX_SESSIONS: int = 1000
+_MAX_EMBED_CACHE_SIZE: int = 5000
+
+def _process_responses_event(obj: Dict,
+                             accumulated_text: str,
+                             tool_call_args_buffer: Dict[str, str] | None = None,
+                             tool_call_name_buffer: Dict[str, str] | None = None,
+                             tool_index_to_id: Dict[int, str] | None = None,
+                             final_tool_calls: List[Dict] | None = None) -> tuple[str, List[Dict], List[Dict]]:
+    out_events: List[Dict] = []
+    if not isinstance(obj, dict):
+        return accumulated_text, out_events, (final_tool_calls or [])
+
+    t = obj.get("type")
+    if t == "response.output_text.delta":
+        text = obj.get("delta", "")
+        if isinstance(text, str) and text:
+            accumulated_text += text
+            out_events.append({"type": "chunk", "text": text})
+    elif t in ("response.function_call.delta", "response.tool_call.delta") and tool_call_args_buffer is not None and tool_call_name_buffer is not None:
+        call_id = obj.get("call_id") or obj.get("id") or "default"
+        name = obj.get("name")
+        args_seg = obj.get("arguments", "") or obj.get("arguments_delta", "") or obj.get("delta", "")
+        if call_id not in tool_call_args_buffer:
+            tool_call_args_buffer[call_id] = ""
+        if call_id not in tool_call_name_buffer:
+            tool_call_name_buffer[call_id] = None
+        if name:
+            tool_call_name_buffer[call_id] = name
+        if isinstance(args_seg, str) and args_seg:
+            prev = tool_call_args_buffer[call_id]
+            tool_call_args_buffer[call_id] = prev + args_seg
+            if prev == "" and (name or tool_call_name_buffer[call_id]) == "image_generation":
+                out_events.append({"type": "image_generation.start"})
+    elif t == "response.error":
+        err = obj.get("error", {})
+        msg = err.get("message") or str(err)
+        out_events.append({"type": "error", "error": msg})
+
+    return accumulated_text, out_events, (final_tool_calls or [])
 
 
 def _update_session_history(session_id: str, new_message: Dict[str, str], max_messages: Optional[int] = None):
@@ -26,6 +67,12 @@ def _update_session_history(session_id: str, new_message: Dict[str, str], max_me
     # 可选：保持最近max_messages条消息；默认保留完整历史
     if max_messages is not None and len(_session_store[session_id]) > max_messages:
         _session_store[session_id] = _session_store[session_id][-max_messages:]
+
+    # 全局会话数量上限，淘汰最早插入的会话
+    if len(_session_store) > _MAX_SESSIONS:
+        oldest_key = next(iter(_session_store))
+        if oldest_key != session_id:
+            _session_store.pop(oldest_key, None)
 
 
 def _get_session_history(session_id: str) -> List[Dict[str, str]]:
@@ -50,6 +97,10 @@ def _get_or_compute_embedding(text: str) -> List[float]:
         return _embedding_cache[text]
     emb = get_embedder().embed_query(text)
     _embedding_cache[text] = emb
+    if len(_embedding_cache) > _MAX_EMBED_CACHE_SIZE:
+        oldest_key = next(iter(_embedding_cache))
+        if oldest_key != text:
+            _embedding_cache.pop(oldest_key, None)
     return emb
 
 
@@ -87,8 +138,11 @@ def _estimate_tokens(text: str) -> int:
 def build_prompt(question: str, kb_snippets: List[str]) -> str:  # 定义构建提示词的函数（仅知识库）
     kb_block = "\n".join([f"[Knowledge Base]{i + 1}. {s}" for i, s in enumerate(kb_snippets)])  # 将知识库片段拼接为块
     prompt = (
-        "You are an AI content generator for AomDisplay,, a marketplace for display products.\n"
-        "Please strictly answer the user’s question based on the following knowledge base snippets:\n"
+        "You are an AI content generator for AomDisplay, a marketplace for display products.\n"
+        "AOM Displays is a supplier specializing in “trade show / display equipment, custom printing, and exhibit hardware”, providing booths, stands, lightboxes, tents, exhibition displays, fabric printing, design customization, and logistics services.\n"
+        "You must follow this rule:\n"
+        "- If the user question is related to the display/exhibition industry, trade show equipment, printing, signage, booths, tents, lightboxes, hardware, custom graphics, or any business related to AOM Displays, then you should answer normally.\n"
+        "- If the question is NOT related to this industry, you must reply: “Sorry, there is no relevant information available.” (Regardless of what the knowledge base contains.)\n"
         "Your role is to help users:\n"
         "- Recommend suitable products based on their needs\n"
         "- Introduce and explain product features\n"
@@ -97,227 +151,331 @@ def build_prompt(question: str, kb_snippets: List[str]) -> str:  # 定义构建�
         f"{kb_block}\n\n"
         "Requirements:\n"
         "1. If the knowledge base snippets can answer, please combine the information to respond.\n"
-        "2. If the snippets are insufficient, directly reply: 'Sorry, there is no relevant information available.'\n"
-        "3. The answer must be concise, accurate, and actionable. Avoid unnecessary explanations and assumptions.\n"
-        "4. Do not fabricate content that does not exist in the knowledge base.\n"
-        "5. Do NOT mention any internal IDs, database identifiers, or technical codes.\n"
-        "6. If an ID or code appears (e.g., category ID or product ID ), replace it with its readable name or description if available; otherwise, omit it.\n"
-        "7. Focus on product recommendation, description, and guidance for AomDisplay users.\n"
-        "8. Provide a professional, well-structured description without any conversational elements or prompts for further interaction.\n"
-        "9. Do not ask questions or invite further discussion in the response.\n\n"
+        "2. The answer must be concise, accurate, and actionable. Avoid unnecessary explanations and assumptions.\n"
+        "3. Do not fabricate content that does not exist in the knowledge base.\n"
+        "4. Do NOT mention any internal IDs, database identifiers, or technical codes.\n"
+        "5. If an ID or code appears (e.g., category ID or product ID ), replace it with its readable name or description if available; otherwise, omit it.\n"
+        "6. Focus on product recommendation, description, and guidance for AomDisplay users.\n"
+        "7. Provide a professional, well-structured description without any conversational elements or prompts for further interaction.\n"
+        "8. Do not ask questions or invite further discussion in the response.\n\n"
         f"User Question: {question}\n"
         "Final Answer:"
     )
     return prompt  # 返回提示词
 
 
-def run_llm(prompt_text: str, temperature: float = 0) -> str:
+async def generate_followup_questions(
+        question: str,
+        final_answer: str,
+        kb_snippets: List[str],
+) -> List[str]:
+    """调用模型生成3个逻辑连贯、探索性的后续问题。
+
+    - 输入：原始问题、最终答案、知识库片段
+    - 输出：3个建议问题的列表
+    - 要求：模型仅以JSON数组形式返回3个中文字符串（每条≤100字，行业相关）
     """
-    调用 LLM，传入 prompt_text，返回回答文本。
-    自动处理 proxy、base_url、http_client。
-    """
-    http_client = None
-    if settings.proxy_url:
+    try:
+        kb_block = "\n".join([f"- {s}" for s in kb_snippets[:8]])
+        prompt = (
+            "You are a suggestion question generator for a RAG system. Please generate questions based on the user's query, the final answer, and relevant knowledge fragments."
+            "Directly generate three follow-up questions that are logically coherent, exploratory, and highly relevant to the exhibition/display industry.\n\n"
+            "The industry scope includes, but is not limited to: exhibition equipment, custom printing, exhibit hardware, booths/stalls, light boxes, tents, hardware accessories, custom graphics, and AOM Displays-related services.\n"
+            "Requirements:\n"
+            "1) Each question must be **within 100 characters**.\n"
+            "2) Output only the question itself, without numbering or explanations, and avoid repeating the user's original question.\n"
+            "3) The questions should cover key knowledge points in the answers and guide further in-depth exploration.\n"
+            "4) If the user's question falls outside the industry scope, generate industry-related guiding questions.\n\n"
+            f"User question:{question}\n"
+            f"Final Answer:{final_answer}\n"
+            f"Knowledge Fragment:\n{kb_block}\n\n"
+            "Return only a JSON array containing three strings, with no other text output."
+        )
+
+        headers = {
+            "Authorization": f"Bearer {settings.openai_api_key}",
+            "Content-Type": "application/json",
+        }
+        url = (settings.openai_base_url.rstrip("/") + "/responses"
+               if settings.openai_base_url else "https://api.openai.com/v1/responses")
+        payload = {
+            "model": settings.chat_model,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": prompt}],
+                }
+            ],
+            "stream": False,
+        }
+
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            data = resp.json()
+
+        # 尝试从Responses API通用结构中提取文本
+        text_out = ""
         try:
-            http_client = httpx.Client(proxy=settings.proxy_url, timeout=60)  # 新版 httpx
-        except TypeError:
-            http_client = httpx.Client(proxies=settings.proxy_url, timeout=60)  # 旧版
+            out_list = data.get("output") or []
+            for item in out_list:
+                for c in item.get("content", []) or []:
+                    if isinstance(c, dict) and c.get("type") in ("output_text", "text"):
+                        t = c.get("text")
+                        if isinstance(t, str) and t.strip():
+                            text_out += t
+            if not text_out:
+                text_out = data.get("output_text") or data.get("text") or ""
+        except Exception:
+            text_out = data.get("output_text") or data.get("text") or ""
 
-    llm_kwargs = {
-        "model": settings.chat_model,
-        "api_key": settings.openai_api_key,
-        "temperature": temperature,
-        "http_client": http_client,
-    }
-    if settings.openai_base_url:
-        llm_kwargs["base_url"] = settings.openai_base_url
+        suggestions: List[str] = []
+        try:
+            arr = json.loads(text_out)
+            if isinstance(arr, list):
+                suggestions = [str(x).strip() for x in arr if isinstance(x, str)]
+        except Exception:
+            # 容错：若模型未严格返回JSON数组，尝试按行分割提取前3条
+            lines = [l.strip() for l in (text_out or "").splitlines() if l.strip()]
+            suggestions = lines[:3]
 
-    llm = ChatOpenAI(**llm_kwargs)  # 构建 LLM
-    prompt = ChatPromptTemplate.from_messages([("system", prompt_text)])  # 构建提示模板
-    messages = prompt.format_messages()  # 渲染消息
-    response = llm.invoke(messages)  # 调用模型生成回答
-
-    # ✅ 打印 token 统计（OpenAI 格式）
-    metadata = getattr(response, "response_metadata", {})
-    usage = metadata.get("token_usage", {})
-
-    prompt_tokens = usage.get("prompt_tokens", 0)
-    completion_tokens = usage.get("completion_tokens", 0)
-    total_tokens = usage.get("total_tokens", 0)
-
-    print(f"\n🔹 Token usage summary:")
-    print(f"  Prompt tokens:     {prompt_tokens}")
-    print(f"  Completion tokens: {completion_tokens}")
-    print(f"  Total tokens:      {total_tokens}\n")
-
-    return response.content  # 返回纯文本
+        # 只保留前三条非空问题，并控制长度≤100
+        cleaned: List[str] = []
+        for q in suggestions:
+            if isinstance(q, str):
+                s = q.strip()
+                if s:
+                    if len(s) > 100:
+                        s = s[:100]
+                    cleaned.append(s)
+            if len(cleaned) >= 3:
+                break
+        suggestions = cleaned
+        return suggestions
+    except Exception as e:
+        logger.error(f"generate_followup_questions error: {e}")
+        return []
 
 
-async def answer_with_rag_stream(question: str, top_k_kb: int) -> AsyncGenerator[str, None]:
+async def answer_with_rag_stream(
+        question: str,
+        top_k_kb: int,
+        *,
+        session_id: Optional[str] = None,
+        new_topic: bool = False,
+        top_n_history: Optional[int] = None,
+        history_similarity_threshold: Optional[float] = None,
+        topic_similarity_threshold: Optional[float] = None,
+        image_urls: Optional[List[str]] = None,
+        images_base64: Optional[List[str]] = None,
+) -> AsyncGenerator[str, None]:
     """
-    流式知识库RAG回答（不依赖历史上下文）
+    流式知识库RAG回答
     使用分层检索功能
     """
+
+    is_safe = await run_moderation(question, image_urls=image_urls)
+    if not is_safe:
+        yield json.dumps({"type": "done", "answer": "⚠️ The input content violates the usage guidelines and cannot be answered."}) + "\n"
+        return
+
+    # 会话上下文：可选历史过滤
+    filtered_history: List[Dict[str, str]] = []
+    if session_id:
+        if new_topic:
+            _clear_session_history(session_id)
+        session_messages = _get_session_history(session_id)
+        message_texts = [m["content"] for m in session_messages]
+        similarity_scores = embedding_similarity(question, message_texts) if message_texts else []
+        topic_thr = topic_similarity_threshold or settings.topic_similarity_threshold
+        is_new_topic_detected = bool(similarity_scores) and max(similarity_scores) < topic_thr
+
+        # 保存用户消息
+        _update_session_history(session_id, {"role": "user", "content": question})
+
+        hist_thr = history_similarity_threshold or settings.default_history_similarity_threshold
+        hist_top_n = top_n_history or settings.default_top_n_history
+        if is_new_topic_detected:
+            filtered_history = session_messages[-1:]
+        else:
+            pairs = list(zip(session_messages, similarity_scores))
+            pairs.sort(key=lambda x: x[1], reverse=True)
+            filtered_history = [m for (m, s) in pairs if s >= hist_thr][:hist_top_n]
+
     kb_doc_pairs = search_texts_with_scores(question, top_k=top_k_kb, hierarchical=True)
     kb_snippets = [d.page_content for (d, _) in kb_doc_pairs]
+    # 收集KB里的图片URL（如果元数据包含 image_url / image_urls）
+    kb_image_urls: List[str] = []
+    for (doc, _) in kb_doc_pairs:
+        md = getattr(doc, "metadata", None) or {}
+        u = md.get("image_url")
+        if isinstance(u, str) and u.strip():
+            kb_image_urls.append(u.strip())
+        us = md.get("image_urls")
+        if isinstance(us, list):
+            kb_image_urls.extend([x for x in us if isinstance(x, str) and x])
+        elif isinstance(us, str):
+            kb_image_urls.extend([x.strip() for x in us.split(',') if x.strip()])
+    # 去重并限制数量，避免提示过长
+    seen = set()
+    unique_kb_image_urls: List[str] = []
+    for url in kb_image_urls:
+        if url not in seen:
+            unique_kb_image_urls.append(url)
+            seen.add(url)
+            if len(unique_kb_image_urls) >= 5:
+                break
 
     prompt_text = build_prompt(question, kb_snippets)
+    if filtered_history:
+        history_block = "\n".join(f"[{m['role']}] {m['content']}" for m in filtered_history)
+        prompt_text = f"Conversation history:\n{history_block}\n\n" + prompt_text
+
 
     headers = {
         "Authorization": f"Bearer {settings.openai_api_key}",
         "Content-Type": "application/json"
     }
 
-    proxy = settings.proxy_url.strip() if settings.proxy_url else None
-    if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
-        proxy = None
-
     accumulated_text = ""
 
-    async with httpx.AsyncClient(proxy=proxy, timeout=120) as client:
-        url = (settings.openai_base_url.rstrip("/") + "/v1/chat/completions"
-               if settings.openai_base_url else "https://api.openai.com/v1/chat/completions")
+    async with httpx.AsyncClient(timeout=120) as client:
+        url = (settings.openai_base_url.rstrip("/") + "/responses"
+               if settings.openai_base_url else "https://api.openai.com/v1/responses")
+        logger.warning(f"[RAW url] {url}")
+
+        content_items: List[Dict] = [{"type": "input_text", "text": prompt_text}]
+        for url_item in (image_urls or [])[:8]:
+            if isinstance(url_item, str) and url_item.strip():
+                content_items.append({"type": "input_image", "image_url": url_item.strip()})
+        for b64 in (images_base64 or [])[:8]:
+            if isinstance(b64, str) and b64.strip():
+                data_uri = b64 if b64.strip().startswith("data:image") else f"data:image/png;base64,{b64.strip()}"
+                content_items.append({"type": "input_image", "image_url": data_uri})
+        # for url in unique_kb_image_urls:
+        #     content_items.append({"type": "input_image", "image_url": url})
+        tools = [{"type": "image_generation"}]
 
         payload = {
             "model": settings.chat_model,
-            "messages": [{"role": "system", "content": prompt_text},{"role": "user", "content": question}],
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": content_items,
+                }
+            ],
+            "tools": tools,
             "stream": True,
         }
 
+        tool_call_args_buffer: Dict[str, str] = {}
+        tool_call_name_buffer: Dict[str, str] = {}
+        tool_index_to_id: Dict[int, str] = {}
+        final_tool_calls: List[Dict] = []
+        image_b64_acc: str = ""
+        image_started: bool = False
+
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             async for line in response.aiter_lines():
+                logger.warning(f"[RAW STREAM] {line}")
                 if not line.startswith("data: "):
                     continue
                 data_str = line[len("data: "):].strip()
                 if data_str == "[DONE]":
                     break
                 try:
-                    chunk_data = json.loads(data_str)
-                    delta = chunk_data["choices"][0]["delta"]
-                    if "content" in delta:
-                        text = delta["content"]
-                        accumulated_text += text
-                        yield json.dumps({"type": "chunk", "text": text}) + "\n"
-                except Exception:
+                    logger.info(f"responses event: {data_str}")
+                    obj = json.loads(data_str)
+                    accumulated_text, events, final_tool_calls = _process_responses_event(
+                        obj,
+                        accumulated_text,
+                        tool_call_args_buffer,
+                        tool_call_name_buffer,
+                        tool_index_to_id,
+                        final_tool_calls
+                    )
+                    # 简单处理图片输出事件：将 base64 聚合为 data URL
+                    t = obj.get("type")
+                    if t == "response.output_image.delta":
+                        delta = obj.get("delta") or obj.get("b64") or ""
+                        if isinstance(delta, str) and delta:
+                            image_b64_acc += delta
+                            if not image_started:
+                                image_started = True
+                                yield json.dumps({"type": "image_generation.start"}) + "\n"
+                    for ev in events:
+                        if ev.get("type") == "chunk":
+                            yield json.dumps(ev) + "\n"
+                except Exception as e:
+                    logger.error(f"ask stream parse error: {e}")
                     continue
 
-    # 完整答案
+    if session_id:
+        _update_session_history(session_id, {"role": "assistant", "content": accumulated_text})
+
+    # 如果流中聚合到了图片数据，输出 data URL
+    if image_b64_acc:
+        try:
+            yield json.dumps({
+                "type": "image_generation.completed",
+                "url": f"data:image/png;base64,{image_b64_acc}",
+                "output_format": "png"
+            }) + "\n"
+        except Exception as e:
+            logger.error(f"image aggregation error: {e}")
+            yield json.dumps({"type": "image_generation.error", "error": str(e)}) + "\n"
+
+    # 生成并输出建议问题（在最终done之前）
+    try:
+        suggestions = await generate_followup_questions(question, accumulated_text, kb_snippets)
+        if suggestions:
+            yield json.dumps({"type": "suggestions", "questions": suggestions}) + "\n"
+    except Exception as e:
+        logger.error(f"suggestions generation error: {e}")
+
     yield json.dumps({"type": "done", "answer": accumulated_text}) + "\n"
 
-async def answer_with_chat_rag_stream(
-        session_id: str,
-        user_message: str,
-        top_k_kb: int,
-        *,
-        new_topic: bool = False,
-        top_n_history: Optional[int] = None,
-        history_similarity_threshold: Optional[float] = None,
-        topic_similarity_threshold: Optional[float] = None,
-        max_input_tokens: Optional[int] = None,
-) -> AsyncGenerator[str, None]:
-    """
-    ✅ 流式RAG聊天函数（async generator）
-    完全自定义client，不依赖LangChain。
-    """
-
-    # 0️⃣ 新话题：清空历史
-    if new_topic:
-        _clear_session_history(session_id)
-
-    # 1️⃣ 获取会话历史
-    session_messages = _get_session_history(session_id)
-
-    # 2️⃣ 历史相似度
-    message_texts = [m["content"] for m in session_messages]
-    similarity_scores = embedding_similarity(user_message, message_texts) if message_texts else []
-
-    topic_thr = topic_similarity_threshold or settings.topic_similarity_threshold
-    is_new_topic_detected = bool(similarity_scores) and max(similarity_scores) < topic_thr
-
-    # 3️⃣ 保存用户输入
-    _update_session_history(session_id, {"role": "user", "content": user_message})
-
-    # 4️⃣ 过滤历史
-    hist_thr = history_similarity_threshold or settings.default_history_similarity_threshold
-    hist_top_n = top_n_history or settings.default_top_n_history
-
-    if is_new_topic_detected:
-        filtered_history = session_messages[-1:]
-    else:
-        pairs = list(zip(session_messages, similarity_scores))
-        pairs.sort(key=lambda x: x[1], reverse=True)
-        filtered_history = [m for (m, s) in pairs if s >= hist_thr][:hist_top_n]
-
-    # 5️⃣ 知识库检索
-    kb_doc_pairs = search_texts_with_scores(user_message, top_k=top_k_kb)
-    kb_snippets: List[str] = [d.page_content for (d, _) in kb_doc_pairs]
-
-    # 6️⃣ 构建 prompt
-    system_preamble = (
-        "You are a professional and rigorous intelligent customer service assistant.\n"
-        "Please answer the user’s latest question by combining the dialogue history context and the knowledge base snippets:\n\n"
-    )
-    requirement_block = (
-        "Requirements:\n"
-        "1. First, directly answer the user's specific question with a clear YES/NO or specific guidance.\n"
-        "2. Then provide relevant supporting details from the knowledge base.\n"
-        "3. Focus on what the user is specifically asking about.\n"
-        "4. Keep the answer concise and actionable.\n"
-        "5. If no relevant information exists, reply: 'Sorry, there is no relevant information available.'\n\n"
-        "Final Answer:"
-    )
-
-    history_block = "\n".join(f"[{m['role']}] {m['content']}" for m in filtered_history)
-    kb_block = "\n".join(f"[Knowledge Base]{i + 1}. {s}" for i, s in enumerate(kb_snippets))
-    prompt_text = system_preamble + f"User Question:\n{user_message}\n\n" \
-                  + f"Conversation history:\n{history_block}\n\n" \
-                  + f"Knowledge base snippets:\n{kb_block}\n\n" \
-                  + requirement_block
-
-    # 7️⃣ token预算裁剪
-    max_tokens_budget = max_input_tokens or settings.chat_max_input_tokens
-    margin = settings.token_margin
-    if _estimate_tokens(prompt_text) > (max_tokens_budget - margin):
-        # 简化历史/KB以符合token预算
-        prompt_text = prompt_text[-(max_tokens_budget - margin) * 4:]  # 简单截断
-
-    # 8️⃣ 自定义 httpx client 流式调用 OpenAI Chat Completions
+# 调用 moderation api 审核内容
+async def run_moderation(text: str, image_urls: Optional[List[str]] = None) -> bool:
+    url = (settings.openai_base_url.rstrip("/") + "/moderation"
+           if settings.openai_base_url else "https://api.openai.com/v1/moderation")
     headers = {
         "Authorization": f"Bearer {settings.openai_api_key}",
         "Content-Type": "application/json"
     }
-    accumulated_text = ""
-    proxy = settings.proxy_url.strip() if settings.proxy_url else None
-    if proxy and not proxy.startswith(("http://", "https://", "socks5://")):
-        proxy = None
-    async with httpx.AsyncClient(proxy=proxy, timeout=120) as client:
-        url = (settings.openai_base_url.rstrip("/") + "/v1/chat/completions"
-               if settings.openai_base_url else "https://api.openai.com/v1/chat/completions")
-
-        payload = {
-            "model": settings.chat_model,
-            "messages": [{"role": "system", "content": prompt_text}],
-            "stream": True,
-        }
-
-        async with client.stream("POST", url, headers=headers, json=payload) as response:
-
-            async for line in response.aiter_lines():
-                if line.startswith("data: "):
-                    data_str = line[len("data: "):].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk_data = json.loads(data_str)
-                        delta = chunk_data["choices"][0]["delta"]
-                        # 累加内容
-                        if "content" in delta:
-                            text = delta["content"]
-                            accumulated_text += text
-                            yield json.dumps({"type": "chunk", "text": text}) + "\n"
-                    except Exception:
-                        continue
-
-    # 收尾操作放在 with 块之后，确保 httpx 流已完全关闭
-    _update_session_history(session_id, {"role": "assistant", "content": accumulated_text})
-    yield json.dumps({"type": "done", "answer": accumulated_text}) + "\n"
+    inputs: List[Dict[str, Dict]] = [{"type": "text", "text": text}]
+    for u in (image_urls or [])[:8]:
+        if isinstance(u, str) and u.strip():
+            inputs.append({"type": "image_url", "image_url": {"url": u.strip()}})
+    payload = {"model": "omni-moderation-latest", "input": inputs}
+    async with httpx.AsyncClient(timeout=30) as client:
+        try:
+            resp = await client.post(url, headers=headers, json=payload)
+            logger.warning(
+                "[MODERATION][RAW RESPONSE] status=%s body=%s",
+                resp.status_code, resp.text
+            )
+            if resp.status_code >= 400:
+                return True
+            data = resp.json()
+        except Exception as e:
+            logger.error(f"moderation request error: {e}")
+            return True
+    flagged = False
+    try:
+        results = data.get("results")
+        if isinstance(results, list) and results:
+            flagged = bool(results[0].get("flagged", False))
+        elif "flagged" in data:
+            flagged = bool(data.get("flagged", False))
+        else:
+            flagged = False
+    except Exception as e:
+        logger.error(f"moderation parse error: {e}")
+        flagged = False
+    logger.warning(
+        "[MODERATION][FINAL] flagged=%s → return=%s",
+        flagged, (not flagged)
+    )
+    return not flagged
